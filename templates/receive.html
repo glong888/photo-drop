@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhotoDrop · 收件箱</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body class="receive-page">
+
+  <!-- 顶部标题栏 -->
+  <header class="topbar">
+    <h1>📥 收件箱</h1>
+    <span class="topbar-status">
+      <span class="dot disconnected" id="connDot"></span>
+      <span id="connText">连接中…</span>
+    </span>
+    <span class="topbar-spacer"></span>
+    <!-- 窄屏时显示的左面板折叠按钮 -->
+    <button type="button" class="panel-toggle" id="panelToggle" aria-label="切换目录面板">☰ 目录</button>
+    <span class="topbar-count" id="photoCount">0 张</span>
+  </header>
+
+  <div class="receive-body">
+
+    <!-- 左侧目录面板 -->
+    <aside class="dir-panel" id="dirPanel">
+      <h2>保存到</h2>
+
+      <!-- 两个 tab：「快捷目录」「浏览目录」 -->
+      <div class="dir-tabs" role="tablist">
+        <button type="button" class="active" id="tabPresetBtn" role="tab">快捷目录</button>
+        <button type="button" id="tabBrowseBtn" role="tab">浏览目录</button>
+      </div>
+
+      <!-- 快捷目录面板 -->
+      <div class="dir-tab-pane active" id="panePreset">
+        <ul class="dir-list" id="presetList">
+          <li style="color: var(--c-text-faint); font-size: 13px;">加载中…</li>
+        </ul>
+      </div>
+
+      <!-- 浏览目录面板 -->
+      <div class="dir-tab-pane" id="paneBrowse">
+        <div class="browse-path" id="browsePath">/</div>
+        <button type="button" class="up-btn" id="upBtn">↩ 返回上级</button>
+        <ul class="dir-list" id="browseList"></ul>
+      </div>
+
+      <!-- 当前已选目录（两种模式共用） -->
+      <div class="selected-dir-box">
+        <strong>当前选中</strong>
+        <div class="selected-path" id="selectedPath"><span class="selected-empty">未选择目录</span></div>
+      </div>
+    </aside>
+
+    <!-- 右侧主区 -->
+    <main class="main-area">
+      <!-- 工具栏 -->
+      <div class="toolbar">
+        <button type="button" class="btn-mini" id="selectAllBtn">全选</button>
+        <button type="button" class="btn-mini" id="invertBtn">反选</button>
+        <span class="toolbar-spacer"></span>
+        <button type="button" class="btn-save" id="saveBtn" disabled>
+          保存选中 <span id="selectedNum">(0)</span>
+        </button>
+      </div>
+
+      <!-- 照片网格 -->
+      <div class="grid-wrap">
+        <!-- 空状态 -->
+        <div class="empty-state" id="emptyState">
+          <div class="empty-icon">📭</div>
+          <div class="empty-text">等待手机发送照片…</div>
+        </div>
+        <div class="photo-grid" id="photoGrid" hidden></div>
+      </div>
+    </main>
+
+  </div>
+
+  <!-- Toast 容器 -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <!-- Socket.IO 客户端（CDN） -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+  <!-- 收件逻辑 -->
+  <script src="{{ url_for('static', filename='receive.js') }}"></script>
+</body>
+</html>

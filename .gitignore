@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# 收件临时区（不放版本控制）
+data/inbox/*
+data/inbox/.thumbs/
+
+# uv lock 保留提交
+# uv.lock
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Mimosa 安全扫描本地状态（工具产物，非项目源文件）
+.mimosa/
