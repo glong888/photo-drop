@@ -295,8 +295,13 @@
     }
     var ids = Array.from(checked);
     saveBtn.disabled = true;
-    var oldText = saveBtn.textContent;
-    saveBtn.textContent = "保存中…";
+    // 注意：不能用 saveBtn.textContent="保存中…"，那样会销毁内部的 <span id="selectedNum">，
+    // 导致后续 updateSelectedNum() 写到已分离的旧节点，选中计数永远不再更新。
+    // 改法：保存按钮第一个子文本节点改文字 + 隐藏计数 span；保存完恢复。
+    var numSpan = document.getElementById("selectedNum");
+    var oldNumDisplay = numSpan.style.display;
+    numSpan.style.display = "none";
+    saveBtn.firstChild.nodeValue = "保存中…";
 
     fetch("/api/save", {
       method: "POST",
@@ -345,8 +350,11 @@
         toast("error", "保存失败", "网络错误：" + (err && err.message ? err.message : "请检查连接"));
       })
       .finally(function () {
+        // 恢复按钮文字 + 计数 span（不销毁 DOM 结构，保证 updateSelectedNum 仍有效）
+        saveBtn.firstChild.nodeValue = "保存选中 ";
+        numSpan.style.display = oldNumDisplay;
         saveBtn.disabled = checked.size === 0;
-        saveBtn.textContent = oldText;
+        updateSelectedNum();
       });
   });
 
@@ -590,6 +598,9 @@
   // 初始化
   // ==========================================================================
   loadPresets();
+  // 页面加载即拉一次 inbox 清单：即使 Socket.IO 连接失败/CDN 加载失败，
+  // 用户也能看到已有照片，不会卡在"等待手机发送照片"空状态。
+  syncPhotos();
   updateCount();
   updateSelectedNum();
 })();

@@ -56,8 +56,8 @@
     <span id="connText">正在连接服务器…</span>
   </div>
 
-  <!-- Socket.IO 客户端（CDN） -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+  <!-- Socket.IO 客户端（本地托管，不依赖外网 CDN） -->
+  <script src="{{ url_for('static', filename='socket.io.min.js') }}"></script>
   <!-- 上传逻辑 -->
   <script src="{{ url_for('static', filename='upload.js') }}"></script>
 </body>

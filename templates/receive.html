@@ -82,8 +82,8 @@
   <!-- Toast 容器 -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <!-- Socket.IO 客户端（CDN） -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+  <!-- Socket.IO 客户端（本地托管，不依赖外网 CDN） -->
+  <script src="{{ url_for('static', filename='socket.io.min.js') }}"></script>
   <!-- 收件逻辑 -->
   <script src="{{ url_for('static', filename='receive.js') }}"></script>
 </body>

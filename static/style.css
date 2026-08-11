@@ -13,6 +13,12 @@
   padding: 0;
 }
 
+/* HTML [hidden] 属性必须胜过任何 display 规则（如 .empty-state 的 display:flex），
+   否则 JS 设置 element.hidden=true 后空状态等元素仍会显示。 */
+[hidden] {
+  display: none !important;
+}
+
 :root {
   --c-primary: #4f9cf9;
   --c-primary-dark: #3a86e0;
