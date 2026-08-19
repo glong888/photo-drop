@@ -1,16 +1,26 @@
-"""PhotoDrop Flask 主应用。
+"""PhotoDrop Flask 主应用（v2：局域网文件互传站）。
 
-手机端上传照片 → 服务端临时存入 inbox 并生成缩略图 → 电脑端通过 SocketIO
-实时收到通知，选目录后批量接收。内存清单 PHOTOS 维护 inbox 状态。
+任意设备（手机/电脑）打开同一页面：上传文件 → 服务端临时存入 inbox →
+所有已连接设备通过 SocketIO 实时收到通知。接收方式有两种：
+
+1. 浏览器直接下载（单文件 / 选中多个打包 zip）——落到「当前设备」；
+2. 保存到服务所在电脑的目录（预设/浏览选目录）——适合服务端主机归档。
+
+内存清单 FILES 维护 inbox 状态。
 
 所有路由 / 字段名 / 事件名严格遵循 INTERFACE.md，请勿随意修改。
 """
 
+import io
 import os
+import re
 import shutil
 import socket
+import tempfile
 import threading
+import time
 import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -19,13 +29,13 @@ from flask import (
     Flask,
     abort,
     jsonify,
+    redirect,
     render_template,
     request,
     send_file,
 )
 from flask_socketio import SocketIO
 from PIL import Image
-from werkzeug.utils import secure_filename
 
 import config
 
@@ -34,12 +44,23 @@ import config
 # 全局状态
 # ────────────────────────────────────────────────────────────────────
 
-# inbox 内存清单：key = photo_id，value = 数据模型 dict（见 INTERFACE.md）
-PHOTOS: dict[str, dict] = {}
-# 保护 PHOTOS 字典并发读写（上传写、保存删、thumb 读）
-PHOTOS_LOCK = threading.Lock()
+# inbox 内存清单：key = file_id，value = 数据模型 dict（见 INTERFACE.md）
+FILES: dict[str, dict] = {}
+# 保护 FILES 字典并发读写（上传写、保存删、下载/zip 读）
+FILES_LOCK = threading.Lock()
+# 串行化「探测唯一目标名 + shutil.move」——跨文件系统时 move 退化为
+# copy+delete 可达数秒，不能放在 FILES_LOCK 里（会卡住上传/清单/缩略图）；
+# 但 _unique_dest 的 exists 探测与 move 必须原子，否则并发保存会互相覆盖。
+SAVE_LOCK = threading.Lock()
 
 app = Flask(__name__)
+# 请求体硬上限：Werkzeug 收到 Content-Length 超限的请求直接 413，
+# 不会先把整个 body 落盘再由视图层拒绝（+2MB 留 multipart 编码开销）。
+# 没有这一层，MAX_FILE_MB 的校验发生在完整收包之后，防线形同虚设。
+app.config["MAX_CONTENT_LENGTH"] = (
+    config.MAX_FILE_MB * 1024 * 1024 + 2 * 1024 * 1024
+)
+
 # 允许 CORS（局域网内部用，前端可能从任意 IP 访问后端）
 socketio = SocketIO(app, cors_allowed_origins="*")
 
@@ -61,7 +82,7 @@ def _human_size(num_bytes: int) -> str:
     return f"{size:.1f} TB"
 
 
-def _new_photo_id() -> str:
+def _new_file_id() -> str:
     """生成 6 位十六进制 id，用于前端引用。"""
     return uuid.uuid4().hex[:6]
 
@@ -88,6 +109,11 @@ def _ensure_within_home(target) -> Path | None:
     return None
 
 
+def _is_image_ext(ext: str) -> bool:
+    """扩展名是否属于图片集合（决定是否生成缩略图）。"""
+    return ext in config.IMAGE_EXTENSIONS
+
+
 def _generate_thumbnail(src_path: Path, thumb_path: Path) -> None:
     """生成 200x200 JPEG 缩略图，写至 thumb_path。
 
@@ -110,17 +136,43 @@ def _generate_thumbnail(src_path: Path, thumb_path: Path) -> None:
             print(f"  [错误] 占位图也生成失败：{e2}")
 
 
-def _make_safe_name(original: str, ext: str) -> str:
-    """对原始文件名做 secure_filename 清洗，保留白名单扩展名。
+def _strip_unsafe(s: str) -> str:
+    """去掉路径分隔符与控制字符（保留中文/空格等正常字符）。"""
+    return "".join(
+        ch for ch in s if ord(ch) >= 32 and ch not in ("/", "\\")
+    )
 
-    secure_filename 会清掉中文/空格/特殊字符，stem 被清空时回退为 ``photo``。
-    扩展名统一用白名单里的小写 ext（已经是 .lower()）。
+
+def _split_name(original: str) -> tuple[str, str]:
+    """把原始文件名清洗为 (stem, ext)。
+
+    v2 起不再用 secure_filename——它会把中文名（简历.pdf）塌缩成空串。
+    这里只去掉路径分隔符与控制字符（防穿越/防乱码），保留中文：
+    - 先取 basename（客户端可能传带路径的名字）；
+    - 裸 ".."/"." 塌缩为空时回退 stem="file"；
+    - 扩展名仅保留字母数字且 ≤10 位（否则视作无扩展名），统一小写。
+    拼目标路径时 stem 不含 "/"、".."，因此不存在穿越风险。
     """
-    raw_stem = original.rsplit(".", 1)[0] if "." in original else original
-    safe_stem = secure_filename(raw_stem)
-    if not safe_stem:
-        safe_stem = "photo"
-    return f"{safe_stem}.{ext}"
+    base = _strip_unsafe(original.replace("\\", "/").rsplit("/", 1)[-1]).strip()
+    if base and set(base) == {"."}:
+        base = ""  # 裸 ".."、"." 等
+    if "." in base:
+        stem, _, raw_ext = base.rpartition(".")
+        if not stem and base.startswith("."):
+            # 点开头文件(.gitignore/.bashrc)：整体视为无扩展名的 stem，
+            # 否则 rpartition 会把 ".gitignore" 拆成 stem="" + ext="gitignore"
+            stem, raw_ext = base, ""
+    else:
+        stem, raw_ext = base, ""
+    ext = re.sub(r"[^0-9a-zA-Z]", "", raw_ext).lower()[:10]
+    stem = stem.strip()[:120] or "file"
+    return stem, ext
+
+
+def _clean_device_name(raw: str | None) -> str:
+    """清洗前端上报的设备名：去控制字符、截断、空则「未知设备」。"""
+    name = _strip_unsafe((raw or "").strip())[: config.MAX_DEVICE_NAME]
+    return name or "未知设备"
 
 
 def _unique_dest(directory: Path, stem: str, fext: str) -> Path:
@@ -128,7 +180,7 @@ def _unique_dest(directory: Path, stem: str, fext: str) -> Path:
 
     优先用 ``stem.ext``；已存在则加 ``_YYYYMMDD_HHMMSS`` 后缀；同秒内若仍
     冲突（批量场景常见），再追加 ``_2``、``_3`` … 直到唯一。这样即使一次保存
-    多张经 secure_filename 塌缩成同名的照片，也不会互相覆盖丢文件。
+    多个经清洗后同名的文件，也不会互相覆盖丢数据。
     """
     base = f"{stem}.{fext}" if fext else stem
     dest = directory / base
@@ -150,21 +202,45 @@ def _unique_dest(directory: Path, stem: str, fext: str) -> Path:
     return dest
 
 
+def _make_payload(record: dict) -> dict:
+    """内部记录 → 对外 file 对象（不含服务端内部 path）。"""
+    payload = {
+        "id": record["id"],
+        "name": record["name"],
+        "size": record["size"],
+        "size_human": record["size_human"],
+        "uploaded_at": record["uploaded_at"],
+        "from_device": record.get("from_device", "未知设备"),
+        "is_image": _is_image_ext(record["ext"]),
+    }
+    if payload["is_image"]:
+        payload["thumb_url"] = f"/thumb/{record['id']}"
+    return payload
+
+
+def _hex6_or_404(file_id: str) -> None:
+    """id 必须是 6 位十六进制，否则 404（防路径穿越/注入）。"""
+    if len(file_id) != 6 or not all(
+        c in "0123456789abcdef" for c in file_id
+    ):
+        abort(404)
+
+
 # ────────────────────────────────────────────────────────────────────
 # 页面路由
 # ────────────────────────────────────────────────────────────────────
 
 
 @app.route("/")
-def page_upload():
-    """手机端上传页。"""
-    return render_template("upload.html")
+def page_index():
+    """统一主页：任何设备都能在这里发文件 + 收文件。"""
+    return render_template("index.html")
 
 
 @app.route("/receive")
-def page_receive():
-    """电脑端收件页。"""
-    return render_template("receive.html")
+def page_receive_legacy():
+    """旧版电脑端收件页入口，重定向到统一主页（兼容历史书签/二维码）。"""
+    return redirect("/")
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -174,11 +250,11 @@ def page_receive():
 
 @app.route("/api/upload", methods=["POST"])
 def api_upload():
-    """手机端上传一张照片。
+    """上传一个文件（任意类型）。
 
-    流程：取文件 → 校验扩展名 → 校验大小 → secure_filename 清洗 → 生成 id →
-    存入 inbox（文件名带 id 后缀防重名）→ 生成缩略图 → 写 PHOTOS →
-    SocketIO 广播 photo_received → 返回 photo 对象。
+    流程：取文件 → 清洗文件名/设备名 → 校验大小 → 生成 id →
+    存入 inbox（文件名带 id 后缀防重名）→ 图片生成缩略图 → 写 FILES →
+    SocketIO 广播 file_received → 返回 file 对象。
     """
     # 1. 取文件
     if "file" not in request.files:
@@ -188,15 +264,12 @@ def api_upload():
         return jsonify(ok=False, error="没有文件"), 400
     original = file.filename
 
-    # 2. 校验扩展名（白名单）
-    ext = original.rsplit(".", 1)[-1].lower() if "." in original else ""
-    if ext not in config.ALLOWED_EXTENSIONS:
-        return jsonify(ok=False, error="不支持的文件类型"), 400
+    # 2. 清洗文件名与设备名
+    stem, ext = _split_name(original)
+    from_device = _clean_device_name(request.form.get("from_device"))
+    display_name = f"{stem}.{ext}" if ext else stem
 
-    # 3. secure_filename 清洗
-    safe_name = _make_safe_name(original, ext)
-
-    # 4. 校验大小（seek 到末尾 tell 拿字节数）
+    # 3. 校验大小（seek 到末尾 tell 拿字节数）
     try:
         stream = file.stream
         stream.seek(0, os.SEEK_END)
@@ -207,82 +280,164 @@ def api_upload():
     if size == 0:
         return jsonify(ok=False, error="文件为空"), 400
     if size > config.MAX_FILE_MB * 1024 * 1024:
-        return jsonify(ok=False, error="文件过大"), 400
+        return jsonify(
+            ok=False, error=f"文件过大（上限 {config.MAX_FILE_MB} MB）"
+        ), 400
 
-    # 5. 生成 id 与存盘文件名（带 id 后缀防 inbox 内重名）
-    photo_id = _new_photo_id()
-    stem = safe_name.rsplit(".", 1)[0]
-    saved_name = f"{stem}_{photo_id}.{ext}"
+    # 4. 生成 id 与存盘文件名（带 id 后缀防 inbox 内重名）
+    file_id = _new_file_id()
+    saved_name = f"{stem}_{file_id}" + (f".{ext}" if ext else "")
     saved_path = config.INBOX_DIR / saved_name
 
-    # 6. 存盘（文件名本身唯一，无需加锁）
+    # 5. 存盘（文件名本身唯一，无需加锁）
     try:
         file.save(saved_path)
     except Exception as e:  # noqa: BLE001
         return jsonify(ok=False, error=f"保存失败：{e}"), 500
 
-    # 7. 缩略图（失败用占位图，不阻断上传）
-    thumb_path = config.THUMB_DIR / f"{photo_id}.jpg"
-    _generate_thumbnail(saved_path, thumb_path)
+    # 6. 图片才生成缩略图（失败用占位图，不阻断上传）
+    if _is_image_ext(ext):
+        thumb_path = config.THUMB_DIR / f"{file_id}.jpg"
+        _generate_thumbnail(saved_path, thumb_path)
 
-    # 8. 写入内存清单（加锁）
+    # 7. 写入内存清单（加锁）
     now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    size_human = _human_size(size)
     record = {
-        "id": photo_id,
-        "name": safe_name,
+        "id": file_id,
+        "name": display_name,
         "saved_name": saved_name,
         "path": str(saved_path),
+        "ext": ext,
         "size": size,
-        "size_human": size_human,
+        "size_human": _human_size(size),
         "uploaded_at": now,
+        "from_device": from_device,
     }
-    with PHOTOS_LOCK:
-        PHOTOS[photo_id] = record
+    with FILES_LOCK:
+        FILES[file_id] = record
 
-    # 9. 构造对外 photo 对象（用 thumb_url 而非内部 path）
-    photo_payload = {
-        "id": photo_id,
-        "name": safe_name,
-        "size": size,
-        "size_human": size_human,
-        "uploaded_at": now,
-        "thumb_url": f"/thumb/{photo_id}",
-    }
-
-    # 10. 广播给电脑端
+    # 8. 广播给所有在线设备
     # 注：从 REST 处理函数调用 socketio.emit 时，不传 ``to=`` 即默认广播给
     # 所有连接的客户端（见 flask_socketio.SocketIO.emit 文档）。
-    # 旧版的 ``broadcast=True`` 参数已被移除，传了会透传给底层 Server.emit
-    # 并抛 TypeError。
-    socketio.emit(config.EVENT_PHOTO_RECEIVED, photo_payload)
+    socketio.emit(config.EVENT_FILE_RECEIVED, _make_payload(record))
 
-    return jsonify(ok=True, photo=photo_payload), 200
+    return jsonify(ok=True, file=_make_payload(record)), 200
 
 
-@app.route("/api/photos", methods=["GET"])
-def api_photos():
-    """返回当前 inbox 中所有照片的清单。
+@app.route("/api/files", methods=["GET"])
+def api_files():
+    """返回当前 inbox 中所有文件的清单。
 
-    用途：电脑端收件页加载时/SocketIO 重连后拉一次做初始同步，解决
-    「接收端晚连错过 photo_received 广播」「CDN 加载失败收不到事件」
+    用途：设备连接/SocketIO 重连后拉一次做初始同步，解决
+    「接收端晚连错过 file_received 广播」「CDN 加载失败收不到事件」
     「服务重启后内存清单丢失」等问题。
     """
-    with PHOTOS_LOCK:
-        items = [
-            {
-                "id": r["id"],
-                "name": r["name"],
-                "size": r["size"],
-                "size_human": r["size_human"],
-                "uploaded_at": r["uploaded_at"],
-                "thumb_url": f"/thumb/{r['id']}",
-            }
-            for r in PHOTOS.values()
-        ]
-    # 按上传时间排序，新照片在后面（与实时追加顺序一致）
+    with FILES_LOCK:
+        items = [_make_payload(r) for r in FILES.values()]
+    # 按上传时间排序，新文件在后面（与实时追加顺序一致）
     items.sort(key=lambda x: x["uploaded_at"])
-    return jsonify(ok=True, photos=items), 200
+    return jsonify(ok=True, files=items), 200
+
+
+@app.route("/file/<file_id>")
+def file_download(file_id):
+    """取原文件。默认 inline（浏览器可预览图片/视频/PDF），?dl=1 强制下载。
+
+    conditional=True 让 Flask 支持 Range 请求，视频预览拖进度条需要。
+    """
+    _hex6_or_404(file_id)
+    with FILES_LOCK:
+        record = FILES.get(file_id)
+        if record is None:
+            abort(404)
+        path = record["path"]
+        name = record["name"]
+
+    if not Path(path).is_file():
+        # 刚被其他设备「保存到目录」移走了
+        abort(404)
+
+    try:
+        return send_file(
+            path,
+            as_attachment=request.args.get("dl") == "1",
+            download_name=name,
+            conditional=True,
+        )
+    except FileNotFoundError:
+        # is_file 检查与 send_file 打开之间被并发 /api/save move 走 → 404
+        abort(404)
+
+
+@app.route("/api/download_zip", methods=["POST"])
+def api_download_zip():
+    """把选中的多个文件打包成 zip 返回（浏览器端「批量下载」用）。
+
+    SpooledTemporaryFile：64MB 以内走内存，超过自动落盘临时文件，
+    响应发送完在 after_this_request 里关闭，不产生残留。
+    """
+    data = request.get_json(silent=True) or {}
+    file_ids = data.get("file_ids", [])
+    if not isinstance(file_ids, list) or not file_ids:
+        return jsonify(ok=False, error="file_ids 为空"), 400
+
+    # 快照记录（加锁取引用，打包在锁外做，避免长时间持锁阻塞上传）
+    records = []
+    with FILES_LOCK:
+        for fid in file_ids:
+            r = FILES.get(str(fid))
+            if r:
+                records.append(dict(r))
+
+    if not records:
+        return jsonify(ok=False, error="文件不在 inbox 中"), 400
+
+    spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
+    packed: list[str] = []
+    with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as zf:
+        used_names: set[str] = set()
+        for r in records:
+            src = Path(r["path"])
+            if not src.is_file():
+                continue  # 已被其他端保存/移走，跳过
+            # zip 内用对外显示名；不同设备传来同名文件时加序号防覆盖
+            arc = r["name"]
+            stem, dot, ext = arc.rpartition(".")
+            if not dot:
+                stem, ext = arc, ""
+            seq = 2
+            while arc in used_names:
+                suffix = f"_{seq}"
+                arc = f"{stem}{suffix}.{ext}" if ext else f"{stem}{suffix}"
+                seq += 1
+            used_names.add(arc)
+            try:
+                zf.write(src, arcname=arc)
+                packed.append(arc)
+            except (OSError, ValueError) as e:  # noqa: BLE001
+                print(f"  [警告] 打包跳过 {arc}：{e}")
+
+    if not packed:
+        spool.close()
+        return jsonify(ok=False, error="选中的文件都已不在 inbox 中"), 400
+
+    spool.seek(0)
+    zip_name = f"photodrop_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+
+    # 不要用 after_this_request 关 spool：回调在视图返回后、响应体尚未发送时
+    # 执行，会把文件提前关掉（实测 ValueError: I/O operation on closed file）。
+    # send_file 内部用 werkzeug 的 FileWrapper 包裹文件对象，响应发送完成后
+    # 自动 close——SpooledTemporaryFile 随之删除滚落的临时文件，无残留。
+    resp = send_file(
+        spool,
+        as_attachment=True,
+        download_name=zip_name,
+        mimetype="application/zip",
+    )
+    # 快照后部分文件可能被其他端保存移走而跳过打包：把实际打包数告诉
+    # 前端，避免「选 10 个只收到 7 个」无声丢文件。
+    resp.headers["X-Packed-Count"] = str(len(packed))
+    return resp
 
 
 @app.route("/api/browse", methods=["GET"])
@@ -332,7 +487,7 @@ def api_browse():
 
 @app.route("/api/presets", methods=["POST"])
 def api_presets():
-    """返回预设目录列表 + HOME 路径（电脑端快捷下拉用）。
+    """返回预设目录列表 + HOME 路径（「保存到服务端目录」快捷下拉用）。
 
     注：INTERFACE.md 约定此接口用 POST。
     name 取相对 HOME 的路径（如 ``Pictures/raw``），HOME 之外则取最后一级目录名。
@@ -354,17 +509,18 @@ def api_presets():
 
 @app.route("/api/save", methods=["POST"])
 def api_save():
-    """电脑端把选中照片保存到指定目录。
+    """把选中文件保存到服务所在电脑的指定目录。
 
-    对每个 photo_id：从 inbox 移动到 target_dir，同名文件加时间戳后缀，
-    删缩略图，从 PHOTOS 移除。最后广播 phone_update 通知手机端。
+    对每个 file_id：从 inbox 移动到 target_dir，同名文件加时间戳后缀，
+    删缩略图，从 FILES 移除。最后广播 files_saved 通知所有端。
+    请求体兼容旧字段名 photo_ids。
     """
     data = request.get_json(silent=True) or {}
-    photo_ids = data.get("photo_ids", [])
+    file_ids = data.get("file_ids") or data.get("photo_ids") or []
     target_dir_raw = data.get("target_dir", "")
 
-    if not isinstance(photo_ids, list) or not photo_ids:
-        return jsonify(ok=False, error="photo_ids 为空"), 400
+    if not isinstance(file_ids, list) or not file_ids:
+        return jsonify(ok=False, error="file_ids 为空"), 400
     if not target_dir_raw:
         return jsonify(ok=False, error="target_dir 为空"), 400
 
@@ -378,80 +534,90 @@ def api_save():
     saved = []
     failed = []
 
-    with PHOTOS_LOCK:
-        for photo_id in photo_ids:
-            record = PHOTOS.get(photo_id)
-            if not record:
-                failed.append({"id": photo_id, "name": photo_id,
-                               "error": "照片不在 inbox 中"})
-                continue
+    # SAVE_LOCK：保证「选唯一目标名 + move」原子（不互相覆盖）；
+    # FILES_LOCK 只在读写清单的瞬间持有，move 的慢 IO 不阻塞上传端。
+    with SAVE_LOCK:
+        for file_id in file_ids:
+            with FILES_LOCK:
+                record = FILES.get(str(file_id))
+                if not record:
+                    failed.append({"id": file_id, "name": str(file_id),
+                                   "error": "文件不在 inbox 中"})
+                    continue
 
-            src = Path(record["path"])
-            # 移到目标目录时用原始 name（不带 id 后缀）
-            base_name = record["name"]
-            # 扩展名（来自白名单清洗，已小写）
-            if "." in base_name:
-                stem, _, fext = base_name.rpartition(".")
-            else:
-                stem, fext = base_name, ""
+                src = Path(record["path"])
+                # 移到目标目录时用原始 name（不带 id 后缀）
+                base_name = record["name"]
+                if "." in base_name:
+                    stem, _, fext = base_name.rpartition(".")
+                else:
+                    stem, fext = base_name, ""
+
+                try:
+                    # 同名冲突 → 循环找唯一目标名，避免批量同秒时间戳重复导致覆盖。
+                    # 优先 _YYYYMMDD_HHMMSS 后缀；同秒内再追加 _2、_3 …
+                    dest = _unique_dest(target, stem, fext)
+                except Exception as e:  # noqa: BLE001
+                    failed.append({"id": file_id, "name": record["name"],
+                                   "error": str(e)})
+                    continue
 
             try:
-                # 同名冲突 → 循环找唯一目标名，避免批量同秒时间戳重复导致覆盖丢照片。
-                # 优先 _YYYYMMDD_HHMMSS 后缀；同秒内再追加 _2、_3 …
-                dest = _unique_dest(target, stem, fext)
-
                 shutil.move(str(src), str(dest))
 
                 # 删缩略图（失败不影响保存结果）
                 try:
-                    (config.THUMB_DIR / f"{photo_id}.jpg").unlink(missing_ok=True)
+                    (config.THUMB_DIR / f"{file_id}.jpg").unlink(missing_ok=True)
                 except Exception:  # noqa: BLE001
                     pass
 
                 saved.append({
-                    "id": photo_id,
+                    "id": file_id,
                     "name": record["name"],
                     "final_path": str(dest),
                 })
 
-                # 从内存清单移除
-                del PHOTOS[photo_id]
+                # 从内存清单移除（move 已成功；统一转 str，与 get 的
+                # key 类型一致，防止调用方传非字符串 id 时记录残留）
+                with FILES_LOCK:
+                    FILES.pop(str(file_id), None)
             except Exception as e:  # noqa: BLE001
-                failed.append({"id": photo_id, "name": record["name"],
+                failed.append({"id": file_id, "name": record["name"],
                                "error": str(e)})
 
-    # 广播给手机端（saved_count / names / target_dir）
-    socketio.emit(
-        config.EVENT_PHONE_UPDATE,
-        {
-            "saved_count": len(saved),
-            "names": [s["name"] for s in saved],
-            "target_dir": str(target),
-        },
-    )
+    # 只有真的保存了文件才广播；全部失败（如已被其他端保存）时
+    # 发「已保存 0 个」会误导发送方以为成功。
+    if saved:
+        socketio.emit(
+            config.EVENT_FILES_SAVED,
+            {
+                "ids": [str(s["id"]) for s in saved],
+                "saved_count": len(saved),
+                "names": [s["name"] for s in saved],
+                "target_dir": str(target),
+            },
+        )
 
     return jsonify(ok=True, saved=saved, failed=failed), 200
 
 
-@app.route("/thumb/<photo_id>")
-def thumb(photo_id):
-    """返回指定照片的缩略图（image/jpeg，200x200）。"""
-    # 输入校验：必须是 6 位十六进制（防止路径穿越）
-    if len(photo_id) != 6 or not all(
-        c in "0123456789abcdef" for c in photo_id
-    ):
-        abort(404)
+@app.route("/thumb/<file_id>")
+def thumb(file_id):
+    """返回指定图片的缩略图（image/jpeg，200x200）。"""
+    _hex6_or_404(file_id)
 
-    # 必须在 inbox 中存在
-    with PHOTOS_LOCK:
-        if photo_id not in PHOTOS:
+    # 锁内把小缩略图（约 10KB）读进内存再返回：避免「检查存在 →
+    # send_file 打开」之间被并发的 /api/save 删掉文件导致 500。
+    with FILES_LOCK:
+        if file_id not in FILES:
+            abort(404)
+        thumb_path = config.THUMB_DIR / f"{file_id}.jpg"
+        try:
+            data = thumb_path.read_bytes()
+        except OSError:
             abort(404)
 
-    thumb_path = config.THUMB_DIR / f"{photo_id}.jpg"
-    if not thumb_path.is_file():
-        abort(404)
-
-    return send_file(thumb_path, mimetype="image/jpeg")
+    return send_file(io.BytesIO(data), mimetype="image/jpeg")
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -467,6 +633,13 @@ def on_connect():
 @socketio.on("disconnect")
 def on_disconnect():
     print(f"  [SocketIO] 客户端已断开：sid={request.sid}")
+
+
+@socketio.on(config.EVENT_NEW_CONNECTION)
+def on_new_connection(data):
+    """设备上线时上报身份（页面 connect 后 emit）。仅日志诊断用。"""
+    name = (data or {}).get("name") if isinstance(data, dict) else None
+    print(f"  [SocketIO] 设备上线：{name or '未署名'} (sid={request.sid})")
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -493,54 +666,91 @@ def _get_lan_ip() -> str:
 
 
 def _rebuild_index_from_inbox() -> int:
-    """启动时扫描 inbox，把残留的照片文件重新登记进 PHOTOS。
+    """启动时扫描 inbox，把残留的文件重新登记进 FILES。
 
-    inbox 文件名格式是 ``{stem}_{photo_id}.{ext}``，末尾的 6 位 hex 即
-    photo_id。这样服务重启后，上次未保存的照片不会变成看不到的孤儿文件，
-    电脑端通过 ``GET /api/photos`` 仍能看到。
+    inbox 文件名格式是 ``{stem}_{file_id}.{ext}``，末尾的 6 位 hex 即
+    file_id。这样服务重启后，上次未处理的文件不会变成看不到的孤儿文件，
+    各端通过 ``GET /api/files`` 仍能看到。from_device 是内存信息，
+    重启后无法恢复，统一显示「未知设备」。
 
     返回恢复的记录数。无法解析的文件保留在磁盘上但不登记（不删用户数据）。
     """
-    import re
-
     restored = 0
     hex6 = re.compile(r"_([0-9a-f]{6})$")
     for f in config.INBOX_DIR.iterdir():
         if not f.is_file():
             continue
-        # 从 saved_name 反解 photo_id：{stem}_{6hex}.{ext}
+        # 从 saved_name 反解 file_id：{stem}_{6hex}.{ext}
         m = hex6.search(f.stem)
         if not m:
             continue  # 文件名不符合命名规则，跳过（不删）
-        photo_id = m.group(1)
-        with PHOTOS_LOCK:
-            if photo_id in PHOTOS:
+        file_id = m.group(1)
+        with FILES_LOCK:
+            if file_id in FILES:
                 continue  # 已登记（几乎不会发生）
         ext = f.suffix.lstrip(".").lower()
-        if ext not in config.ALLOWED_EXTENSIONS:
-            continue
-        # 还原对外 name：去掉 _{photo_id} 后缀
+        # 还原对外 name：去掉 _{file_id} 后缀
         display_stem = f.stem[: m.start()]
-        name = f"{display_stem}.{ext}" if display_stem else f"photo.{ext}"
+        name = f"{display_stem}.{ext}" if display_stem else (
+            f"file.{ext}" if ext else "file"
+        )
         stat = f.stat()
-        with PHOTOS_LOCK:
-            PHOTOS[photo_id] = {
-                "id": photo_id,
+        with FILES_LOCK:
+            FILES[file_id] = {
+                "id": file_id,
                 "name": name,
                 "saved_name": f.name,
                 "path": str(f),
+                "ext": ext,
                 "size": stat.st_size,
                 "size_human": _human_size(stat.st_size),
                 "uploaded_at": datetime.fromtimestamp(
                     stat.st_mtime
                 ).strftime("%Y-%m-%dT%H:%M:%S"),
+                "from_device": "未知设备",
             }
-        # 缩略图缺失则补生成
-        thumb_path = config.THUMB_DIR / f"{photo_id}.jpg"
-        if not thumb_path.is_file():
-            _generate_thumbnail(f, thumb_path)
+        # 缩略图缺失则补生成（仅图片）
+        if _is_image_ext(ext):
+            thumb_path = config.THUMB_DIR / f"{file_id}.jpg"
+            if not thumb_path.is_file():
+                _generate_thumbnail(f, thumb_path)
         restored += 1
     return restored
+
+
+def _cleanup_expired_files() -> int:
+    """清理登记表中超过 INBOX_MAX_AGE_DAYS 天的残留文件（在 rebuild 之后调用）。
+
+    inbox 长期「只增不减」会单调吃磁盘（收件方忘了取、设备早已离线）。
+    只删「已登记进 FILES」的文件——即文件名能严格反解出 file_id 的；
+    用户手放的普通文件（哪怕碰巧以 6 位十六进制结尾，如 IMG_123456.jpg）
+    不会进登记表，因此绝不会被误删。默认保留 7 天，0 禁用。
+    """
+    max_age = getattr(config, "INBOX_MAX_AGE_DAYS", 0)
+    if max_age <= 0:
+        return 0
+    cutoff = time.time() - max_age * 86400
+    with FILES_LOCK:
+        candidates = list(FILES.values())
+    expired = []
+    for r in candidates:
+        try:
+            if Path(r["path"]).stat().st_mtime < cutoff:
+                expired.append(r)
+        except OSError:
+            # 文件已不在磁盘（被手动删过）：也纳入清理，顺手移除登记
+            expired.append(r)
+    removed = 0
+    for r in expired:
+        try:
+            Path(r["path"]).unlink(missing_ok=True)
+            (config.THUMB_DIR / f"{r['id']}.jpg").unlink(missing_ok=True)
+            with FILES_LOCK:
+                FILES.pop(r["id"], None)
+            removed += 1
+        except OSError as e:  # noqa: BLE001
+            print(f"  [警告] 清理过期文件失败：{r['name']} ({e})")
+    return removed
 
 
 def main():
@@ -549,16 +759,19 @@ def main():
     config.THUMB_DIR.mkdir(parents=True, exist_ok=True)
 
     print("=" * 60)
-    print("  PhotoDrop 启动中")
+    print("  PhotoDrop 启动中（v2 · 局域网文件互传站）")
     print("=" * 60)
 
-    # 2. 恢复上次未保存的 inbox 照片（防止重启后变孤儿）
-    print("\n[1/4] 扫描 inbox 恢复未处理照片...")
+    # 2. 恢复上次未处理的 inbox 文件（防止重启后变孤儿）→ 清理过期残留
+    print("\n[1/4] 扫描 inbox...")
     restored = _rebuild_index_from_inbox()
+    expired = _cleanup_expired_files()
+    if expired:
+        print(f"      已清理 {expired} 个超过保留期（{config.INBOX_MAX_AGE_DAYS} 天）的文件")
     if restored:
-        print(f"      恢复 {restored} 张未处理照片")
-    else:
-        print("      inbox 为空，无需恢复")
+        print(f"      恢复 {restored} 个未处理文件")
+    elif not expired:
+        print("      inbox 无待处理文件")
 
     # 3. 校验预设目录（config 内部会打印过滤提示）
     print("\n[2/4] 校验预设目录...")
@@ -567,27 +780,25 @@ def main():
 
     # 4. 获取本机 IP 并打印访问地址
     ip = _get_lan_ip()
-    computer_url = f"http://{ip}:{config.PORT}/receive"
-    phone_url = f"http://{ip}:{config.PORT}/"
+    page_url = f"http://{ip}:{config.PORT}/"
 
     print(f"\n[3/4] 本机局域网 IP：{ip}")
-    print(f"      电脑端收件页： {computer_url}")
-    print(f"      手机端上传页： {phone_url}")
+    print(f"      所有设备访问同一页面（发文件 + 收文件）：")
+    print(f"      {page_url}")
 
-    # 5. 打印手机端访问二维码（方便扫码）
+    # 5. 打印二维码（方便其他设备扫码直开）
     # 注意：print_ascii(tty=True) 在非交互终端(重定向/脚本)会抛 OSError: Not a tty，
     # 改用 tty=False 输出为字符串再打印，TTY/非 TTY 都兼容。
-    print("\n[4/4] 用手机扫码直接打开上传页：")
+    print("\n[4/4] 手机/其他电脑扫码直接打开：")
     qr = qrcode.QRCode(border=1)
-    qr.add_data(phone_url)
-    import io
+    qr.add_data(page_url)
     buf = io.StringIO()
     qr.print_ascii(out=buf, tty=False)
     print(buf.getvalue())
 
     print("\n  服务运行中，按 Ctrl+C 退出。\n")
 
-    # 5. 启动服务（0.0.0.0 监听所有网卡，局域网可访问）
+    # 6. 启动服务（0.0.0.0 监听所有网卡，局域网可访问）
     socketio.run(
         app,
         host="0.0.0.0",

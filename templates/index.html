@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <!-- 移动端适配：宽度=设备宽度，初始缩放 1，禁止用户缩放避免误触 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>PhotoDrop · 局域网文件互传</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body class="app-page">
+
+  <!-- 顶部标题栏 -->
+  <header class="topbar">
+    <h1>📡 PhotoDrop</h1>
+    <span class="topbar-sub">局域网互传</span>
+    <span class="topbar-status">
+      <span class="dot disconnected" id="connDot"></span>
+      <span id="connText">连接中…</span>
+    </span>
+    <span class="topbar-spacer"></span>
+    <!-- 设备名（点击修改；互传时对方靠它分辨谁发的） -->
+    <button type="button" class="device-chip" id="deviceNameBtn" title="点击修改设备名">
+      <span id="deviceNameText">…</span> ✎
+    </button>
+    <!-- 保存到服务端目录的面板开关 -->
+    <button type="button" class="panel-toggle" id="panelToggle" aria-label="切换保存目录面板">📂 保存到目录…</button>
+    <span class="topbar-count" id="fileCount">0 个文件</span>
+  </header>
+
+  <div class="app-body">
+
+    <!-- 左侧目录面板：仅「保存到服务所在电脑」时用，默认隐藏 -->
+    <aside class="dir-panel" id="dirPanel">
+      <h2>保存到服务端目录</h2>
+      <p class="dir-panel-tip">文件会落到运行 PhotoDrop 服务的那台电脑；想存到当前设备请用「下载选中」。</p>
+
+      <!-- 两个 tab：「快捷目录」「浏览目录」 -->
+      <div class="dir-tabs" role="tablist">
+        <button type="button" class="active" id="tabPresetBtn" role="tab">快捷目录</button>
+        <button type="button" id="tabBrowseBtn" role="tab">浏览目录</button>
+      </div>
+
+      <!-- 快捷目录面板 -->
+      <div class="dir-tab-pane active" id="panePreset">
+        <ul class="dir-list" id="presetList">
+          <li style="color: var(--c-text-faint); font-size: 13px;">加载中…</li>
+        </ul>
+      </div>
+
+      <!-- 浏览目录面板 -->
+      <div class="dir-tab-pane" id="paneBrowse">
+        <div class="browse-path" id="browsePath">/</div>
+        <button type="button" class="up-btn" id="upBtn">↩ 返回上级</button>
+        <ul class="dir-list" id="browseList"></ul>
+      </div>
+
+      <!-- 当前已选目录（两种模式共用） -->
+      <div class="selected-dir-box">
+        <strong>当前选中</strong>
+        <div class="selected-path" id="selectedPath"><span class="selected-empty">未选择目录</span></div>
+      </div>
+    </aside>
+
+    <!-- 主区 -->
+    <main class="main-area">
+
+      <!-- ── 发送区：任何设备都能发 ── -->
+      <section class="send-card" id="sendCard">
+        <div class="send-row">
+          <button type="button" class="picker" id="pickerBtn" aria-label="选择文件">
+            <span class="picker-icon">＋</span>
+            <span>选择 / 拖入文件</span>
+            <span class="picker-sub">任意类型 · 可多选 · 发给局域网其他设备</span>
+          </button>
+          <button type="button" class="btn-primary" id="sendBtn" disabled>发送</button>
+        </div>
+        <input type="file" id="fileInput" class="file-input-hidden" multiple />
+
+        <!-- 已选待发列表 -->
+        <section id="selectedSection" hidden>
+          <div class="section-title">
+            <span>待发送 <span id="selectedCount">0</span> 个</span>
+            <button type="button" id="clearAllBtn" class="thumb-remove" title="全部清空" aria-label="全部清空">清空</button>
+          </div>
+          <ul class="thumb-list" id="fileQueue"></ul>
+        </section>
+
+        <!-- 发送进度 -->
+        <section class="send-progress" id="sendProgress" hidden>
+          <div class="send-status" id="sendStatus">正在发送 0/0</div>
+          <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+        </section>
+
+        <!-- 单文件错误聚合区 -->
+        <div id="errBox" hidden></div>
+      </section>
+
+      <!-- ── 收件区：所有设备共享的收件箱 ── -->
+      <section class="inbox-area">
+        <div class="toolbar">
+          <button type="button" class="btn-mini" id="selectAllBtn">全选</button>
+          <button type="button" class="btn-mini" id="invertBtn">反选</button>
+          <span class="toolbar-spacer"></span>
+          <button type="button" class="btn-mini btn-download" id="downloadBtn" disabled>⬇ 下载选中 <span id="downloadNum">(0)</span></button>
+          <button type="button" class="btn-save" id="saveBtn" disabled>
+            💾 保存到服务端 <span id="selectedNum">(0)</span>
+          </button>
+        </div>
+
+        <div class="grid-wrap">
+          <!-- 空状态 -->
+          <div class="empty-state" id="emptyState">
+            <div class="empty-icon">📭</div>
+            <div class="empty-text">收件箱空着——选上面的「＋」把文件发给其他设备</div>
+          </div>
+          <div class="photo-grid" id="fileGrid" hidden></div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Toast 容器 -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <!-- Socket.IO 客户端（本地托管，不依赖外网 CDN） -->
+  <script src="{{ url_for('static', filename='socket.io.min.js') }}"></script>
+  <!-- 主逻辑：发送 + 收件 -->
+  <script src="{{ url_for('static', filename='main.js') }}"></script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 [project]
 name = "photo-drop"
 version = "0.1.0"
-description = "局域网照片投递站：手机上传，电脑端选目录接收"
+description = "局域网文件互传站：任意设备互发任意文件，可下载或保存到服务端目录"
 requires-python = ">=3.12"
 dependencies = [
     "flask>=3.0",
